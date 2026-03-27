@@ -1,6 +1,6 @@
 ---
 name: journal-issue-biology-screener
-description: Collect article metadata for a specified journal volume or issue, screen the results for biology-relevant papers, and export the curated set to JSON and Excel. Use when Codex needs to handle PNAS, Nature Microbiology, Science, or Cell requests such as collecting all articles from a target volume or issue, filtering for biology-related papers, or exporting the curated results to Excel.
+description: Collect article metadata for a specified journal volume or issue, screen the results for biology-relevant papers, and export the curated set to JSON and Excel. Use when Codex needs to handle PNAS, Nature, Nature Microbiology, Science, or Cell requests such as collecting all articles from a target volume or issue, filtering for biology-related papers, or exporting the curated results to Excel. For Nature Portfolio pages, exclude non-research content and keep only research article content.
 ---
 
 # Journal Issue Biology Screener
@@ -21,6 +21,7 @@ The bundled collector intentionally uses Crossref metadata instead of scraping p
 Supported journal keys:
 
 - `pnas`
+- `nature`
 - `nature-microbiology`
 - `science`
 - `cell`
@@ -31,6 +32,8 @@ Supported URL inputs:
 - `https://www.pnas.org/toc/pnas/<volume>/<issue>`
 - `https://www.nature.com/nmicrobiol/volumes/<volume>`
 - `https://www.nature.com/nmicrobiol/volumes/<volume>/issues/<issue>`
+- `https://www.nature.com/nature/volumes/<volume>`
+- `https://www.nature.com/nature/volumes/<volume>/issues/<issue>`
 - `https://www.science.org/loi/science`
 - `https://www.science.org/toc/science/<volume>/<issue>`
 - `https://www.cell.com/cell/home`
@@ -78,6 +81,11 @@ The collector writes one JSON manifest with:
 - journal metadata
 - scan summary
 - normalized article records
+
+Nature-specific rule:
+
+- For `nature.com` journals in this skill, scan the actual Nature issue/article pages and exclude non-research content such as `Editorial`, `News`, `News & Views`, `Comment`, `Correspondence`, `Perspective`, `Research Briefing`, and corrections.
+- Keep only research content confirmed by Nature's current page metadata, primarily records classified as `Article`, `Analysis`, or `Resource`.
 
 ### 2. Screen For Biology-Relevant Articles
 

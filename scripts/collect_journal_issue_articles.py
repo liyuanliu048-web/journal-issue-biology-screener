@@ -32,8 +32,13 @@ SELECT_FIELDS = (
     "issued,page,article-number"
 )
 
-NATURE_URL_RE = re.compile(
+NATURE_MICROBIOLOGY_URL_RE = re.compile(
     r"^https?://(?:www\.)?nature\.com/nmicrobiol/volumes/(?P<volume>\d+)"
+    r"(?:/issues/(?P<issue>\d+))?/?$",
+    re.I,
+)
+NATURE_URL_RE = re.compile(
+    r"^https?://(?:www\.)?nature\.com/nature/volumes/(?P<volume>\d+)"
     r"(?:/issues/(?P<issue>\d+))?/?$",
     re.I,
 )
@@ -51,6 +56,32 @@ CELL_HOME_URL_RE = re.compile(
     r"^https?://(?:www\.)?cell\.com/cell/(?:home|archive)/?$",
     re.I,
 )
+META_TAG_RE = re.compile(r"<meta\s+(?P<attrs>[^>]+)>", re.I)
+ATTR_RE = re.compile(r'([A-Za-z_:][-A-Za-z0-9_:.]*)=(?:"([^"]*)"|\'([^\']*)\')')
+NATURE_ISSUE_LINK_RE_TEMPLATE = r'href=(?:"|\')?(?P<href>/{slug}/volumes/{volume}/issues/\d+)(?:"|\')?'
+NATURE_ARTICLE_BLOCK_RE = re.compile(
+    r'<article class="u-full-height c-card c-card--flush".*?</article>',
+    re.S,
+)
+NATURE_ARTICLE_HREF_RE = re.compile(
+    r'href=(?:"|\')?(?P<href>/articles/[^"\'\s>]+)(?:"|\')?',
+    re.I,
+)
+NATURE_ARTICLE_TITLE_RE = re.compile(
+    r'data-track-label="link"[^>]*>(?P<title>.*?)</a>',
+    re.S,
+)
+NATURE_ARTICLE_TYPE_RE = re.compile(
+    r'<span class="c-meta__type">(?P<typ>.*?)</span>',
+    re.S,
+)
+NATURE_ABSTRACT_RE = re.compile(
+    r'<div class="c-article-section__content" id="Abs1-content">(?P<abstract>.*?)</div>',
+    re.S,
+)
+NATURE_RESEARCH_CARD_TYPES = {"article", "analysis", "resource"}
+NATURE_RESEARCH_PAGE_TYPES = {"article", "analysis", "resource"}
+NATURE_RESEARCH_PAGE_SECTIONS = {"originalpaper", "analysis", "resource"}
 
 
 @dataclass(frozen=True)
@@ -60,6 +91,8 @@ class JournalConfig:
     issn: str
     default_entry_url: str
     aliases: tuple[str, ...]
+    collection_mode: str = "crossref"
+    site_slug: str | None = None
 
 
 JOURNALS: dict[str, JournalConfig] = {
@@ -75,7 +108,18 @@ JOURNALS: dict[str, JournalConfig] = {
         label="Nature Microbiology",
         issn="2058-5276",
         default_entry_url="https://www.nature.com/nmicrobiol/volumes/9",
-        aliases=("nature-microbiology", "nature", "nmicrobiol"),
+        aliases=("nature-microbiology", "nmicrobiol"),
+        collection_mode="nature-portfolio",
+        site_slug="nmicrobiol",
+    ),
+    "nature": JournalConfig(
+        key="nature",
+        label="Nature",
+        issn="0028-0836",
+        default_entry_url="https://www.nature.com/nature/volumes/633",
+        aliases=("nature",),
+        collection_mode="nature-portfolio",
+        site_slug="nature",
     ),
     "science": JournalConfig(
         key="science",
@@ -104,12 +148,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Collect article metadata for a specified volume or issue from PNAS, "
-            "Nature Microbiology, Science, or Cell using Crossref."
+            "Nature, Nature Microbiology, Science, or Cell using Crossref."
         )
     )
     parser.add_argument(
         "--journal",
-        help="Journal key: pnas, nature-microbiology, science, or cell.",
+        help="Journal key: pnas, nature, nature-microbiology, science, or cell.",
     )
     parser.add_argument(
         "--entry-url",
@@ -200,9 +244,13 @@ def normalize_journal_key(value: str | None) -> str | None:
 def infer_from_entry_url(entry_url: str) -> tuple[str, str | None, str | None]:
     url = entry_url.strip()
 
-    match = NATURE_URL_RE.fullmatch(url)
+    match = NATURE_MICROBIOLOGY_URL_RE.fullmatch(url)
     if match:
         return "nature-microbiology", match.group("volume"), match.group("issue")
+
+    match = NATURE_URL_RE.fullmatch(url)
+    if match:
+        return "nature", match.group("volume"), match.group("issue")
 
     match = PNAS_TOC_URL_RE.fullmatch(url)
     if match:
@@ -222,7 +270,7 @@ def infer_from_entry_url(entry_url: str) -> tuple[str, str | None, str | None]:
         return "cell", None, None
 
     raise ValueError(
-        "Unsupported entry URL. Use a supported PNAS, Nature Microbiology, Science, or Cell URL."
+        "Unsupported entry URL. Use a supported Nature, Nature Microbiology, PNAS, Science, or Cell URL."
     )
 
 
@@ -249,16 +297,22 @@ def resolve_request(args: argparse.Namespace) -> tuple[JournalConfig, str, str |
         raise ValueError("Provide --volume or use an entry URL that includes the volume.")
 
     config = JOURNALS[journal_key]
-    entry_url = inferred_entry_url or config.default_entry_url
+    if inferred_entry_url:
+        entry_url = inferred_entry_url
+    elif config.collection_mode == "nature-portfolio":
+        entry_url = build_nature_entry_url(config, volume, issue)
+    else:
+        entry_url = config.default_entry_url
     return config, volume, issue, entry_url
 
 
-def build_request(url: str) -> urllib.request.Request:
+def build_request(url: str, *, accept: str) -> urllib.request.Request:
     return urllib.request.Request(
         url,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "application/json",
+            "Accept": accept,
+            "Accept-Language": "en-GB,en;q=0.9",
         },
     )
 
@@ -266,7 +320,7 @@ def build_request(url: str) -> urllib.request.Request:
 def fetch_json(url: str) -> dict[str, Any]:
     last_error: Exception | None = None
     for attempt in range(1, 6):
-        request = build_request(url)
+        request = build_request(url, accept="application/json")
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
                 payload = json.load(response)
@@ -292,6 +346,164 @@ def fetch_json(url: str) -> dict[str, Any]:
     if last_error is not None:
         raise last_error
     raise RuntimeError("Crossref request failed without an error.")
+
+
+def fetch_text(url: str) -> str:
+    last_error: Exception | None = None
+    for attempt in range(1, 6):
+        request = build_request(
+            url,
+            accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return response.read().decode("utf-8", errors="ignore")
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="ignore")
+            last_error = RuntimeError(
+                f"HTTP {exc.code} while fetching HTML: {normalize_space(body)[:400] or exc.reason}"
+            )
+            if exc.code in RETRYABLE_STATUS_CODES and attempt < 5:
+                time.sleep(min(2 ** attempt, 10))
+                continue
+            raise last_error
+        except urllib.error.URLError as exc:
+            last_error = RuntimeError(f"Network error while fetching HTML: {exc.reason}")
+            if attempt < 5:
+                time.sleep(min(2 ** attempt, 10))
+                continue
+            raise last_error
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("HTML request failed without an error.")
+
+
+def strip_tags(value: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", value)
+    return normalize_space(html.unescape(text))
+
+
+def extract_meta_lists(raw_html: str) -> dict[str, list[str]]:
+    meta: dict[str, list[str]] = {}
+    for match in META_TAG_RE.finditer(raw_html):
+        attrs: dict[str, str] = {}
+        for attr_match in ATTR_RE.finditer(match.group("attrs")):
+            value = attr_match.group(2)
+            if value is None:
+                value = attr_match.group(3)
+            attrs[attr_match.group(1).lower()] = value or ""
+        key = (attrs.get("name") or attrs.get("property") or "").lower()
+        content = attrs.get("content")
+        if key and content is not None:
+            meta.setdefault(key, []).append(html.unescape(content))
+    return meta
+
+
+def first_meta_value(meta: dict[str, list[str]], *keys: str) -> str:
+    for key in keys:
+        values = meta.get(key.lower(), [])
+        for value in values:
+            normalized = normalize_space(value)
+            if normalized:
+                return normalized
+    return ""
+
+
+def all_meta_values(meta: dict[str, list[str]], *keys: str) -> list[str]:
+    values: list[str] = []
+    for key in keys:
+        values.extend(meta.get(key.lower(), []))
+    return dedupe_preserve_order([normalize_space(value) for value in values if normalize_space(value)])
+
+
+def parse_doi_from_identifier(identifier: str) -> str:
+    match = re.search(r"doi:(?P<doi>10\.[^\s]+)", identifier, re.I)
+    if match:
+        return match.group("doi")
+    return identifier
+
+
+def normalize_nature_date(value: str) -> str:
+    text = normalize_space(value)
+    if re.fullmatch(r"\d{4}/\d{2}/\d{2}", text):
+        return text.replace("/", "-")
+    if re.fullmatch(r"\d{4}/\d{2}", text):
+        return text.replace("/", "-")
+    return text
+
+
+def build_nature_entry_url(config: JournalConfig, volume: str, issue: str | None) -> str:
+    if not config.site_slug:
+        return config.default_entry_url
+    if issue:
+        return f"https://www.nature.com/{config.site_slug}/volumes/{volume}/issues/{issue}"
+    return f"https://www.nature.com/{config.site_slug}/volumes/{volume}"
+
+
+def extract_nature_issue_urls(config: JournalConfig, volume: str, volume_html: str) -> list[str]:
+    if not config.site_slug:
+        return []
+    pattern = re.compile(
+        NATURE_ISSUE_LINK_RE_TEMPLATE.format(
+            slug=re.escape(config.site_slug),
+            volume=re.escape(volume),
+        ),
+        re.I,
+    )
+    issue_urls: list[str] = []
+    for match in pattern.finditer(volume_html):
+        full_url = f"https://www.nature.com{match.group('href')}"
+        if full_url not in issue_urls:
+            issue_urls.append(full_url)
+    return issue_urls
+
+
+def extract_nature_issue_candidates(issue_html: str) -> list[dict[str, str]]:
+    candidates: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for block in NATURE_ARTICLE_BLOCK_RE.findall(issue_html):
+        href_match = NATURE_ARTICLE_HREF_RE.search(block)
+        if not href_match:
+            continue
+        article_url = f"https://www.nature.com{href_match.group('href')}"
+        if article_url in seen_urls:
+            continue
+        seen_urls.add(article_url)
+        title_match = NATURE_ARTICLE_TITLE_RE.search(block)
+        card_type_match = NATURE_ARTICLE_TYPE_RE.search(block)
+        candidates.append(
+            {
+                "article_url": article_url,
+                "title": strip_tags(title_match.group("title")) if title_match else "",
+                "card_type": strip_tags(card_type_match.group("typ")) if card_type_match else "",
+            }
+        )
+    return candidates
+
+
+def is_nature_research_candidate(card_type: str) -> bool:
+    normalized = normalize_space(card_type).lower()
+    if not normalized:
+        return True
+    return normalized in NATURE_RESEARCH_CARD_TYPES
+
+
+def is_nature_research_page(page_article_type: str, page_section: str) -> bool:
+    article_type = normalize_space(page_article_type).lower()
+    section = normalize_space(page_section).lower()
+    if article_type:
+        return article_type in NATURE_RESEARCH_PAGE_TYPES
+    if section:
+        return section in NATURE_RESEARCH_PAGE_SECTIONS
+    return False
+
+
+def extract_nature_abstract(article_html: str, meta: dict[str, list[str]]) -> str:
+    match = NATURE_ABSTRACT_RE.search(article_html)
+    if match:
+        return strip_tags(match.group("abstract"))
+    return first_meta_value(meta, "description", "dc.description")
 
 
 def build_crossref_url(
@@ -479,6 +691,77 @@ def article_record_from_item(
     }
 
 
+def nature_article_record(
+    *,
+    article_html: str,
+    article_url: str,
+    card_type: str,
+    config: JournalConfig,
+    target_volume: str,
+    target_issue: str | None,
+) -> dict[str, Any] | None:
+    meta = extract_meta_lists(article_html)
+    page_article_type = first_meta_value(meta, "citation_article_type")
+    page_section = first_meta_value(meta, "prism.section", "dc.type")
+    if not is_nature_research_page(page_article_type, page_section):
+        return None
+
+    doi = first_meta_value(meta, "citation_doi", "doi", "dc.identifier")
+    doi = parse_doi_from_identifier(doi)
+    title = first_meta_value(meta, "citation_title")
+    if not title:
+        title = first_meta_value(meta, "og:title")
+    published_date = normalize_nature_date(
+        first_meta_value(meta, "citation_publication_date", "citation_online_date")
+    )
+    authors_raw = all_meta_values(meta, "citation_author", "dc.creator")
+    authors = [
+        {
+            "given": "",
+            "family": "",
+            "name": name,
+            "sequence": "",
+            "orcid": "",
+            "affiliations": [],
+        }
+        for name in authors_raw
+    ]
+    author_display = "; ".join(author["name"] for author in authors if author["name"])
+    first_page = first_meta_value(meta, "citation_firstpage")
+    last_page = first_meta_value(meta, "citation_lastpage")
+    page_value = first_page
+    if first_page and last_page and last_page != first_page:
+        page_value = f"{first_page}-{last_page}"
+
+    return {
+        "source": "nature.com",
+        "journal_key": config.key,
+        "journal": first_meta_value(meta, "citation_journal_title") or config.label,
+        "publisher": "Springer Nature",
+        "volume": first_meta_value(meta, "citation_volume") or target_volume,
+        "issue": first_meta_value(meta, "citation_issue") or (target_issue or ""),
+        "doi": doi,
+        "doi_url": f"https://doi.org/{doi}" if doi else "",
+        "article_url": article_url,
+        "title": title,
+        "subtitle": "",
+        "type": page_article_type or card_type,
+        "published_date": published_date,
+        "published_year": published_date[:4] if published_date else "",
+        "page": page_value,
+        "article_number": "",
+        "subjects": all_meta_values(meta, "dc.subject"),
+        "abstract_jats": "",
+        "abstract_text": extract_nature_abstract(article_html, meta),
+        "authors": authors,
+        "author_display": author_display,
+        "citation_pdf_url": first_meta_value(meta, "citation_pdf_url"),
+        "nature_card_type": card_type,
+        "nature_page_article_type": page_article_type,
+        "nature_page_section": page_section,
+    }
+
+
 def volume_matches(item: dict[str, Any], target_volume: str) -> bool:
     item_volume = str(item.get("volume", "") or "").strip()
     return item_volume == target_volume
@@ -502,6 +785,72 @@ def page_volume_range(items: list[dict[str, Any]]) -> tuple[int | None, int | No
     return max(numeric_volumes), min(numeric_volumes)
 
 
+def collect_nature_portfolio_articles(
+    *,
+    config: JournalConfig,
+    target_volume: str,
+    target_issue: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if not config.site_slug:
+        raise RuntimeError("Nature collection mode requires a site slug.")
+
+    if target_issue:
+        issue_urls = [build_nature_entry_url(config, target_volume, target_issue)]
+    else:
+        volume_url = build_nature_entry_url(config, target_volume, None)
+        volume_html = fetch_text(volume_url)
+        issue_urls = extract_nature_issue_urls(config, target_volume, volume_html)
+        if not issue_urls:
+            raise RuntimeError(
+                f"No Nature issue URLs were discovered from volume page: {volume_url}"
+            )
+
+    articles: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    issue_cards_seen = 0
+    skipped_non_research_cards = 0
+    skipped_non_research_pages = 0
+
+    for issue_url in issue_urls:
+        issue_html = fetch_text(issue_url)
+        candidates = extract_nature_issue_candidates(issue_html)
+        issue_cards_seen += len(candidates)
+        for candidate in candidates:
+            article_url = candidate["article_url"]
+            if article_url in seen_urls:
+                continue
+            seen_urls.add(article_url)
+
+            if not is_nature_research_candidate(candidate["card_type"]):
+                skipped_non_research_cards += 1
+                continue
+
+            article_html = fetch_text(article_url)
+            record = nature_article_record(
+                article_html=article_html,
+                article_url=article_url,
+                card_type=candidate["card_type"],
+                config=config,
+                target_volume=target_volume,
+                target_issue=target_issue,
+            )
+            if record is None:
+                skipped_non_research_pages += 1
+                continue
+            articles.append(record)
+            time.sleep(DEFAULT_REQUEST_DELAY_SECONDS)
+
+    summary = {
+        "issues_scanned": len(issue_urls),
+        "issue_cards_seen": issue_cards_seen,
+        "matched_articles": len(articles),
+        "skipped_non_research_cards": skipped_non_research_cards,
+        "skipped_non_research_pages": skipped_non_research_pages,
+        "collection_mode": "nature-portfolio",
+    }
+    return articles, summary
+
+
 def collect_articles(
     *,
     config: JournalConfig,
@@ -511,6 +860,13 @@ def collect_articles(
     page_limit: int,
     mailto: str | None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if config.collection_mode == "nature-portfolio":
+        return collect_nature_portfolio_articles(
+            config=config,
+            target_volume=target_volume,
+            target_issue=target_issue,
+        )
+
     cursor = "*"
     target_volume_num = to_int_or_none(target_volume)
     matched: list[dict[str, Any]] = []
@@ -586,6 +942,7 @@ def collect_articles(
         "matched_articles": len(matched),
         "found_target_volume": found_target_volume,
         "stop_reason": stop_reason,
+        "collection_mode": "crossref",
     }
     return matched, summary
 
@@ -673,7 +1030,14 @@ def main() -> int:
     if issue:
         print(f"Issue: {issue}")
     print(f"Matched articles: {len(articles)}")
-    print(f"Pages scanned: {scan_summary['pages_scanned']}")
+    if "pages_scanned" in scan_summary:
+        print(f"Pages scanned: {scan_summary['pages_scanned']}")
+    if "issues_scanned" in scan_summary:
+        print(f"Issues scanned: {scan_summary['issues_scanned']}")
+    if "skipped_non_research_cards" in scan_summary:
+        print(f"Skipped non-research cards: {scan_summary['skipped_non_research_cards']}")
+    if "skipped_non_research_pages" in scan_summary:
+        print(f"Skipped non-research pages: {scan_summary['skipped_non_research_pages']}")
     print(f"Output JSON: {output_path}")
     return 0
 
