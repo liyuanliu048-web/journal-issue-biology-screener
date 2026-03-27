@@ -1,0 +1,4 @@
+interface:
+  display_name: "Journal Biology Screener"
+  short_description: "Collect issue articles and export biology-focused results."
+  default_prompt: "Collect articles for a specified volume or issue, identify the biology-relevant items, and export the curated results to JSON and Excel."
